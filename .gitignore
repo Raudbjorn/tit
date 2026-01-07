@@ -1,0 +1,33 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Local configuration
+.env
+.env.local
+*.local.toml
+
+# TIT data directory
+.tit/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Cargo lock for libraries (keep for binaries)
+# Cargo.lock is included since this has binary crates
+
+# Test artifacts
+*.profraw
+coverage/
+resources/octocrab
+resources/ratatui
+resources/toon

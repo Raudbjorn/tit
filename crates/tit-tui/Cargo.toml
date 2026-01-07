@@ -1,0 +1,25 @@
+[package]
+name = "tit-tui"
+description = "Terminal UI for TIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tit-core.workspace = true
+
+ratatui.workspace = true
+crossterm.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+tokio-test.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,41 @@
+[package]
+name = "tit-core"
+description = "Core types, entities, and orchestration for TIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["full"]
+full = []
+
+[dependencies]
+# Async
+tokio = { workspace = true, features = ["sync", "time"] }
+async-trait.workspace = true
+
+# Serialization
+serde.workspace = true
+serde_json.workspace = true
+
+# Date/Time
+chrono.workspace = true
+
+# Identifiers
+ulid.workspace = true
+
+# Error handling
+thiserror.workspace = true
+
+# Logging
+tracing.workspace = true
+
+[dev-dependencies]
+tokio-test.workspace = true
+proptest.workspace = true
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

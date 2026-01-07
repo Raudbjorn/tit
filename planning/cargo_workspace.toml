@@ -1,0 +1,316 @@
+# TIT - Terminal Issue Tracker
+# Cargo Workspace Configuration
+#
+# Copy this file to the project root as Cargo.toml to initialize the workspace.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/tit-core",
+    "crates/tit-cli",
+    "crates/tit-config",
+    "crates/tit-cache",
+    "crates/tit-ai",
+    "crates/tit-context",
+    "crates/tit-scheduler",
+    "crates/tit-github",
+    "crates/tit-conflict",
+    "crates/tit-tui",
+    "crates/tit-patterns",
+    "crates/tit-skills",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.83"
+authors = ["TIT Contributors"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/username/tit"
+homepage = "https://github.com/username/tit"
+documentation = "https://github.com/username/tit"
+readme = "README.md"
+keywords = ["cli", "ai", "automation", "github", "development"]
+categories = ["command-line-utilities", "development-tools"]
+
+[workspace.dependencies]
+# === Async Runtime ===
+tokio = { version = "1.43", features = ["full", "tracing"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# === CLI ===
+clap = { version = "4.5", features = ["derive", "env", "string"] }
+
+# === TUI ===
+ratatui = { version = "0.29", features = ["all-widgets"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+
+# === Database ===
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid"] }
+
+# === GitHub API ===
+octocrab = { version = "0.44", features = ["stream"] }
+graphql_client = { version = "0.14", features = ["reqwest-blocking"] }
+
+# === Git ===
+gix = { version = "0.68", default-features = false, features = [
+    "blocking-network-client",
+    "max-performance-safe",
+] }
+
+# === Rate Limiting ===
+governor = { version = "0.8", features = ["std", "dashmap"] }
+
+# === Serialization ===
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+# === TOON Format ===
+toon = { version = "0.3", features = ["serde"] }
+
+# === Code Parsing ===
+tree-sitter = "0.24"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-go = "0.23"
+
+# === Graph Algorithms ===
+petgraph = "0.7"
+
+# === Date/Time ===
+chrono = { version = "0.4", features = ["serde"] }
+
+# === Identifiers ===
+ulid = { version = "1.1", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+
+# === Error Handling ===
+thiserror = "2.0"
+anyhow = "1.0"
+
+# === Logging ===
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# === Regex ===
+regex = "1.11"
+
+# === HTTP Client (for webhooks/external APIs) ===
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "json",
+    "stream",
+] }
+
+# === Paths ===
+dirs = "6.0"
+
+# === Hashing ===
+sha2 = "0.10"
+
+# === MCP Server (for Skills/Extensions integration) ===
+jsonrpc-core = "18.0"
+tower = "0.4"
+tower-service = "0.3"
+
+# === YAML (for capabilities.yaml) ===
+serde_yaml = "0.9"
+
+# === Internal Crates ===
+tit-core = { path = "crates/tit-core" }
+tit-config = { path = "crates/tit-config" }
+tit-cache = { path = "crates/tit-cache" }
+tit-ai = { path = "crates/tit-ai" }
+tit-context = { path = "crates/tit-context" }
+tit-scheduler = { path = "crates/tit-scheduler" }
+tit-github = { path = "crates/tit-github" }
+tit-conflict = { path = "crates/tit-conflict" }
+tit-tui = { path = "crates/tit-tui" }
+tit-patterns = { path = "crates/tit-patterns" }
+tit-skills = { path = "crates/tit-skills" }
+
+# === Dev Dependencies ===
+[workspace.dev-dependencies]
+tokio-test = "0.4"
+proptest = "1.5"
+criterion = { version = "0.5", features = ["html_reports"] }
+insta = { version = "1.41", features = ["json", "yaml"] }
+mockall = "0.13"
+wiremock = "0.6"
+tempfile = "3.15"
+fake = { version = "3.0", features = ["derive"] }
+rand = "0.8"
+assert_matches = "1.5"
+pretty_assertions = "1.4"
+
+# === Profiles ===
+
+[profile.dev]
+opt-level = 0
+debug = true
+incremental = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.bench]
+inherits = "release"
+debug = true
+
+# Performance profile for development (faster builds, reasonable perf)
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 1
+
+# === Lints ===
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2024_compatibility = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"
+nursery = "warn"
+cargo = "warn"
+
+# Allow these clippy lints
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+# ============================================================================
+# Individual Crate Configurations (Template)
+# ============================================================================
+#
+# Each crate should have a Cargo.toml like:
+#
+# [package]
+# name = "tit-core"
+# version.workspace = true
+# edition.workspace = true
+# rust-version.workspace = true
+# license.workspace = true
+# repository.workspace = true
+#
+# [dependencies]
+# tokio.workspace = true
+# serde.workspace = true
+# thiserror.workspace = true
+# # etc...
+#
+# [dev-dependencies]
+# tokio-test.workspace = true
+# proptest.workspace = true
+# # etc...
+#
+# [lints]
+# workspace = true
+# ============================================================================
+
+# ============================================================================
+# Crate Dependency Summary
+# ============================================================================
+#
+# tit-cli
+#   └── tit-core
+#       ├── tit-config
+#       ├── tit-cache
+#       ├── tit-ai
+#       ├── tit-context
+#       ├── tit-scheduler
+#       ├── tit-github
+#       ├── tit-conflict
+#       ├── tit-patterns
+#       └── tit-skills
+#
+# tit-tui
+#   └── tit-core
+#
+# tit-skills
+#   ├── tit-core (for types)
+#   ├── tit-context (for tree-sitter integration)
+#   └── tit-github (for issue/PR tools)
+#
+# ============================================================================
+
+# ============================================================================
+# Recommended Feature Flags per Crate
+# ============================================================================
+#
+# tit-core:
+#   - default = ["full"]
+#   - full = ["github", "tui", "patterns"]
+#   - minimal = []  # Just core functionality
+#   - github = ["tit-github"]
+#   - tui = ["tit-tui"]
+#   - patterns = ["tit-patterns"]
+#
+# tit-ai:
+#   - default = ["claude"]
+#   - claude = []
+#   - gemini = []
+#   - aider = []
+#   - all-agents = ["claude", "gemini", "aider"]
+#
+# tit-context:
+#   - default = ["toon"]
+#   - toon = ["toon"]
+#   - tree-sitter = ["tree-sitter", "tree-sitter-rust", ...]
+#   - full = ["toon", "tree-sitter"]
+#
+# tit-skills:
+#   - default = ["mcp-server"]
+#   - mcp-server = ["jsonrpc-core", "tower"]
+#   - claude-skills = []  # Claude Code skill generation
+#   - gemini-extensions = []  # Gemini CLI extension generation
+#   - all-providers = ["claude-skills", "gemini-extensions"]
+#
+# ============================================================================
+
+# ============================================================================
+# Binary Configuration
+# ============================================================================
+
+# Main CLI binary is in tit-cli crate
+# [[bin]]
+# name = "tit"
+# path = "crates/tit-cli/src/main.rs"
+
+# ============================================================================
+# Benchmarks
+# ============================================================================
+
+# Add to individual crates as needed:
+#
+# [[bench]]
+# name = "token_estimation"
+# harness = false
+#
+# [[bench]]
+# name = "toon_encoding"
+# harness = false
+#
+# [[bench]]
+# name = "context_assembly"
+# harness = false
+
+# ============================================================================
+# Examples
+# ============================================================================
+
+# Add to individual crates as needed:
+#
+# [[example]]
+# name = "simple_task"
+# path = "examples/simple_task.rs"

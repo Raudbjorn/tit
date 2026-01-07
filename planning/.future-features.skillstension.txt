@@ -1,0 +1,1557 @@
+<plan 1>
+This is a critical architectural decision. By integrating Skills (Claude/MCP) and Extensions (Gemini Function Calling), you flip the paradigm:
+
+**Currently:** You (the human) act as the glue between the LLM and the terminal.
+**Target:** The LLM acts as the operator; **Titan** becomes the interface the LLM uses to drive the machine.
+
+Yes, you **must** include built-in skills. Without them, the LLM is just a "brain in a jar" that can write text but not touch the keyboard. By giving it "Hands" (Skills), it can compile code, run tests, and check its own work.
+
+Here is the conceptualization and plan for integrating these into Titan.
+
+### 1. The Core Concept: "Titan Standard Library" (TSL)
+
+Instead of writing separate integrations for Gemini and Claude, you should build a unified internal API in Rust called the **Titan Standard Library**.
+
+*   **Abstraction:** Define a Rust `trait` called `TitanTool`.
+*   **Adapters:**
+    *   **Claude Adapter:** Converts `TitanTool` definitions into **MCP (Model Context Protocol)** schemas.
+    *   **Gemini Adapter:** Converts `TitanTool` definitions into **Gemini Function Declarations** (JSON Schema).
+
+When an agent "wants" to perform an action, it calls the abstract tool. Titan intercepts this, executes the safe Rust logic, and returns the result to the model.
+
+### 2. The Built-In Skills (The "Hands")
+
+To facilitate Titan's specific "Feature-based" workflow, you need three categories of built-in skills:
+
+#### A. The "Observer" Skills (Read-Only)
+*   `read_file_tree(path, depth)`: Returns the directory structure (respecting `.gitignore`).
+*   `read_code_context(files, focus_symbol)`: Uses your **Tree-sitter + Toon** engine. The LLM asks for a file, but Titan returns the optimized/compressed token stream.
+*   `query_titan_state()`: Allows the LLM to query the SQLite DB. "What tasks are pending in the current plan?" or "Show me the error log from the last compile."
+
+#### B. The "Operator" Skills (Action)
+*   `shell_execute(command)`: Runs a command. **Crucial:** This must stream stdout/stderr back to the Agent so it can see if tests passed.
+*   `git_operation(op, args)`: A safe wrapper around `octocrab`/git. "Create branch," "Commit," "Push."
+*   `patch_file(path, diff)`: Applies a code change.
+
+#### C. The "Manager" Skills (Meta-Control)
+*   `update_plan(task_id, status)`: The Agent marks a task as "Completed" in the TUI checklist.
+*   `request_human_review(question)`: The Agent pauses execution and pops a modal in your TUI asking you for input.
+
+---
+
+### 3. Integration Architecture
+
+How this fits into your Rust/Ratatui stack:
+
+1.  **The Executor Loop:**
+    *   Titan (Rust) starts a loop.
+    *   It sends the `System Prompt` + `Current Context` + `Tool Definitions` to the LLM.
+    *   **Stop Reason:** If the LLM returns `tool_use` (Claude) or `function_call` (Gemini):
+        1.  Titan parses the request.
+        2.  **Safety Gate:** If the action is destructive (e.g., `git push --force`), Titan flashes a "APPROVE?" prompt in the TUI.
+        3.  Titan runs the Rust function.
+        4.  Titan appends the result to the chat history.
+        5.  Titan invokes the LLM again.
+
+---
+
+### 4. The Planner Update (Add this to your Planning Prompt)
+
+Please append the following section to the **PLANNING** prompt I gave you in the previous turn. This ensures the generated plan covers this specific architecture.
+
+```markdown
+## 5. SPEC-agent-tools.md
+   - **Unified Tool Interface:**
+     - Define a Rust enum `TitanAction` that encompasses all possible agent capabilities.
+     - Design a `ToolRegistry` struct that holds these capabilities.
+   - **MCP & Function Calling Strategy:**
+     - Detail how to serialize `TitanAction` into the JSON schema required by Anthropic's MCP and Google's Function Calling API.
+   - **Built-in Tool List:**
+     - **`fs_tools`**: `read_file`, `write_patch` (smart patching).
+     - **`context_tools`**: `get_ast_summary` (tree-sitter integration).
+     - **`lifecycle_tools`**: `mark_task_complete`, `add_subtask`.
+   - **Safety Layer:**
+     - Define a `Permissions` struct.
+     - How to implement "Human-in-the-loop" approval for tools tagged `SideEffect::High`.
+
+## 6. Update `ARCHITECTURE.md` with Tool Flow
+   - Update the System Diagram to show the "Tool Execution Loop":
+     `LLM -> JSON Request -> Rust Deserializer -> Permission Check -> Execution -> Stdout Capture -> LLM`
+```
+
+### 5. Inspiration: The "Unknown Unknown" of Tool Use
+
+**The "Context Poisoning" Trap:**
+If you give an agent a tool to `read_file`, it will often read the whole file, blow up its context window, and forget the plan.
+*   **Titan's Solution:** You must build a **Middleware Tool**.
+*   Instead of `read_file`, give it `search_codebase` (using `grep` or `ripgrep`).
+*   Force the agent to *locate* the relevant lines first, then only allow it to read small chunks.
+*   **Implementation:** Your `read_code_context` tool should take line numbers or symbol names (via Tree-sitter), effectively preventing the Agent from "doom-scrolling" your source code.
+
+**The "Zombie Process" Trap:**
+Agents using `shell_execute` might start a server (`npm start`) and hang forever waiting for output.
+*   **Titan's Solution:** Your `shell_execute` wrapper must implement a **Timeout** and a **Pattern Matcher**.
+*   If the output matches "Server started on port 3000", Titan should automatically kill the process, capture that it succeeded, and return "Server started successfully" to the agent.
+
+### Summary
+By building these "Skills" directly into Titan, you are moving from **"AI Assistant"** (you ask, it answers) to **"AI Agent"** (you assign a goal, it uses tools to achieve it).
+</plan 1>
+
+<plan 2>
+Based on the architectural principles and technical requirements outlined in the sources, here is the conceptual plan for integrating Claude Skills (via the Model Context Protocol or Tool Use) and Gemini Extensions (Function Calling) into TIT.
+
+Yes, you **must include built-in skills/extensions**. The sources emphasize that "Prompt Injection" (dumping massive context) is inefficient and leads to the "Context Compression Fallacy". By providing built-in skills, you shift from a "Push" model (sending 50 files) to a "Pull" model (the AI actively querying TIT's local state).
+
+### 1. Conceptual Architecture: TIT as a "Local Tool Server"
+Instead of viewing TIT merely as a client that calls AI APIs, conceptualize TIT as a **Local Context Server** that exposes the Rust-managed state (SQLite, Git, TOON) as executable tools for the AIs.
+
+*   **The Inversion:** Currently, TIT plans to fetch data -> compress -> send to AI.
+*   **The Upgrade:** TIT initiates the session, but the **AI calls back into TIT** to request specific data pieces or perform actions.
+*   **Protocol Abstraction:**
+    *   **Claude:** Implement the **Model Context Protocol (MCP)**. TIT acts as an MCP Server.
+    *   **Gemini:** Implement a **Function Calling Loop**. TIT defines a JSON schema of tools and executes them when Gemini requests a tool use.
+
+### 2. Built-in Skills Strategy (The "Standard Library")
+To facilitate TIT's specific features—particularly "Cross-PR Pattern Detection" and "TOON optimization"—you should embed the following skills directly into the binary.
+
+#### A. The "Context Surgeon" Skills (Solving Context Management)
+These skills allow the AI to surgically retrieve data rather than requiring TIT to guess what to send.
+1.  `read_file_toon(path, start_line, end_line)`: Returns the file content encoded in **TOON format** to save tokens.
+    *   *Source Justification:* "Use TOON’s tabular arrays to compress uniform data structure... achieving ~40% token savings".
+2.  `search_project_structure(query)`: Uses **Tree-Sitter** to return signatures/types matching a query, not just regex text.
+    *   *Source Justification:* "Use tree-sitter to parse code structure... instead of sending raw diffs".
+3.  `get_pr_event_log(pr_number)`: Queries TIT's local **SQLite Event Lake** to retrieve the conversation history.
+    *   *Source Justification:* "Store the 'Event Lake'—a normalized log... locally".
+
+#### B. The "Institutional Memory" Skills (Cross-PR Patterns)
+These skills expose the pattern detection engine to the AI.
+1.  `query_risk_patterns(file_path)`: Queries the local vector database/stats engine to see if the file is a "Hotspot" or has "High Churn."
+    *   *Source Justification:* "Hot files / hot directories: same paths keep changing... keep spawning review threads".
+2.  `check_reviewer_preferences(author_id)`: Retrieves the "Pet Peeves" cluster for a specific reviewer (e.g., "Alice always asks for tests").
+    *   *Source Justification:* "Analyze previous PRs from a specific reviewer to identify their 'pet peeves'".
+3.  `find_similar_bugs(code_hunk)`: Uses vector search to find if this code pattern has caused bugs in previous PRs.
+    *   *Source Justification:* "If the system sees you are about to push a code hunk that has a high Cosine Similarity to 5 hunks... flagged as 'bugs'".
+
+#### C. The "Action" Skills (Orchestration)
+1.  `run_local_tests(test_path)`: Executes `cargo test` and returns the output (sanitized).
+    *   *Source Justification:* "Trigger expensive 'Limited' reviewers... only after free ones finish".
+2.  `resolve_thread_if_fixed(thread_id, logic_explanation)`: TIT performs the "Validation Step" before calling GitHub's API.
+    *   *Source Justification:* "Pass both to an LLM in TOON format... Only then call the resolveReviewThread mutation".
+
+### 3. Integration Implementation Plan
+
+#### Phase 1: The "Tool Definition" Trait (Rust)
+Create a unified trait in Rust that abstracts over Claude's and Gemini's differences.
+
+```rust
+// In crate titan-core
+#[async_trait]
+pub trait AgentSkill {
+    fn name(&self) -> &str;
+    fn description(&self) -> &str;
+    fn schema(&self) -> serde_json::Value; // JSON Schema for Gemini
+    async fn execute(&self, args: serde_json::Value) -> Result<String, SkillError>;
+}
+```
+
+#### Phase 2: Claude Integration (MCP Server)
+Since Claude is positioned for "complex reasoning", integration should happen via a local MCP server running inside TIT.
+*   **Mechanism:** When `tit` starts `claude-code` (via subprocess), it should pass configuration pointing to itself as an MCP server.
+*   **Feature Mapping:**
+    *   **Resources:** Map `tit://pr/123/state` to a TOON resource.
+    *   **Prompts:** Expose "Review this PR" as an MCP prompt that automatically pre-loads the "Diff Ranker" summary.
+
+#### Phase 3: Gemini Integration (Native Function Calling)
+Since Gemini is positioned for "fast iteration", use direct function declarations in the API call.
+*   **Mechanism:**
+    1.  TIT constructs the `tools` array in the Gemini API request using the `AgentSkill` trait.
+    2.  TIT enters a loop: `Prompt` -> `Model returns FunctionCall` -> `TIT executes` -> `TIT sends FunctionResponse` -> `Model returns Text`.
+*   **Optimization:** Ensure the return values from functions are **TOON encoded** strings, not raw JSON, to maximize the Gemini context window.
+
+#### Phase 4: TUI Visualization (Observability)
+The TUI must visualize *when* a skill is being used, so the user trusts the agent.
+*   **Right Panel Update:** "Split view... Live 'Action Items' and LLM 'Thought Log'".
+*   **Visualization:** When Gemini calls `search_risk_patterns`, the TUI should display:
+    `[GEMINI] 🛠️ Invoking Tool: query_risk_patterns("auth.rs") ...`
+    `[TITAN]  📊 Found 3 high-risk clusters. Returning TOON packet.`
+
+### 4. Risk Mitigation & Security
+The sources warn about "Secret Leaks" when sending context.
+*   **Middleware:** Implement a "Skill Guard" middleware.
+*   **Logic:** Before executing `read_file_toon` and sending the result back to the AI, run the regex-based "Secret Scanner" on the output.
+*   **Gatekeeper:** If a skill tries to access a file outside the git root (e.g., `~/.ssh`), block it immediately.
+
+### Analogy
+Integrating these skills is like upgrading TIT from being a **Librarian** to a **Laboratory Assistant**.
+Currently (without skills), you (TIT) dump a stack of books (Context) on the AI's desk and say "Write the essay."
+With built-in skills, the AI can say, "I need to check the reference in Book 3, Page 40," or "Run this experiment (Test) and tell me the result." TIT becomes the hands and eyes of the AI, allowing it to interact with the physical project state rather than just hallucinating on static text.
+</plan 2>
+
+<plan 3>
+Yes — it’s worth baking in **first-party “TIT Skills / Extensions”** as *optional* built-ins. The trick is to treat them as **thin adapters** over your core engine, not “logic duplicated in prompt files”. Your Rust core should be the source of truth; Skills/Extensions are UX layers that make the core easy to drive from Claude Code / Gemini CLI.
+
+## How Claude Skills fit into TIT
+
+Claude “Skills” (in Claude Code) are filesystem-discovered Skill directories with `SKILL.md` that Claude auto-applies when the user’s request matches. ([Claude Code][1])
+So TIT can ship a set of **Custom Skills** that basically do two things:
+
+1. **Normalize intent**: “When user asks to plan/dev/review, translate into a concrete `tit ...` command.”
+2. **Enforce process**: consistent checklists, required artifacts, branch naming, test gates, PR etiquette.
+
+### Recommended design
+
+* TIT repo (or user config dir) contains:
+  `./skills/` (or `~/.config/tit/claude/skills/`) with Skill directories like:
+
+  * `tit-planner/SKILL.md`
+  * `tit-developer/SKILL.md`
+  * `tit-pr-sheriff/SKILL.md`
+  * `tit-context-compressor/SKILL.md`
+* Each Skill:
+
+  * tells Claude **what to ask TIT for** (commands + expected outputs),
+  * defines **stop conditions** (“don’t proceed to PR until tests pass / codrabbit clean / plan updated”),
+  * describes **safe boundaries** (never print secrets, never push to protected branches, etc).
+
+### What the Skill actually *does*
+
+Claude Code Skills can be used alongside Claude’s tool use / code execution patterns (the docs describe integrating Skills with the Messages API via code execution containers; shape is identical for built-in vs custom). ([Claude][2])
+In practice, your Skill prompts Claude to run local commands like:
+
+* `tit plan --feature <...> --from-issues 123,124`
+* `tit run --plan ./planning/feature_x.md`
+* `tit pr open --feature <...>`
+
+**Important:** the Skill should not contain “the plan”. It should contain **the protocol** and guardrails.
+
+### Why include built-in Skills?
+
+* They reduce “prompt drift” and make outcomes reproducible.
+* They let you ship your workflow norms as “compiled culture”.
+* They make Claude Code feel like a native front-end to TIT.
+
+## How Gemini CLI Extensions fit into TIT
+
+Gemini CLI has an extension system that packages **prompts, MCP servers, and custom commands** into installable, shareable units. ([Gemini CLI][3])
+So TIT can ship a Gemini extension that exposes **commands** and optionally an **MCP server** for richer tool calls.
+
+### Two integration modes
+
+1. **“CLI wrapper extension” (fast MVP):**
+
+   * Gemini extension defines commands like:
+
+     * `gemini tit plan …`
+     * `gemini tit run …`
+   * Under the hood, it shells out to your Rust binary (`tit`) and streams status back.
+   * Lowest surface area; easiest to keep stable.
+
+2. **“MCP / Tools API extension” (higher ceiling):**
+
+   * The extension includes an MCP server that exposes structured tools:
+
+     * `tit_get_issue(issue_id)`
+     * `tit_generate_plan(feature_spec)`
+     * `tit_apply_patch(diff)`
+     * `tit_run_tests(profile)`
+     * `tit_open_pr(metadata)`
+   * Gemini can then “tool call” your capabilities rather than treating them as text. (Gemini’s ecosystem strongly pushes function/tool calling and built-in tools; extensions can fit that mold.) ([Google AI for Developers][4])
+
+### Why include a built-in Gemini extension?
+
+Because it flips the ergonomics: Gemini becomes a **front-end** to your deterministic engine, instead of a “freehand collaborator” you must supervise.
+
+## Should TIT include built-in ones?
+
+My take: **Yes, but as optional installables**.
+
+### Ship “official” packs
+
+* `tit-skillpack-claude/` (Custom Skills)
+* `tit-extension-gemini/` (Gemini CLI extension)
+* both generated from the same internal “capability manifest” so they don’t diverge.
+
+### Keep the boundary clean
+
+* Core logic lives in Rust.
+* Skills/Extensions only:
+
+  * dispatch commands,
+  * supply structured templates,
+  * enforce checkpoints,
+  * present UI affordances.
+
+## Concrete planning items to add to `./planning`
+
+Add a dedicated section: **“Front-ends: Claude Skills + Gemini Extensions”** with tasks like:
+
+1. **Capability manifest**
+
+   * Define `capabilities.yaml` in TIT:
+
+     * commands, args, outputs, safety constraints, prerequisites.
+   * Used to generate docs + Skills + Gemini extension command definitions.
+
+2. **Claude Skills pack**
+
+   * Create `skills/tit-planner/SKILL.md`, `skills/tit-developer/SKILL.md`, etc.
+   * Each Skill includes:
+
+     * triggers (“when user says plan/dev/review…”),
+     * required artifacts (`./planning/...`),
+     * failure policy (“log to plan, continue with partial progress”),
+     * “never do” constraints.
+
+3. **Gemini extension pack**
+
+   * Provide custom commands mirroring `tit` subcommands.
+   * MVP: wrapper commands.
+   * Later: MCP server for structured tool calls + richer status streaming. ([Gemini CLI][3])
+
+4. **Testing**
+
+   * Snapshot test the generated Skill/extension artifacts (insta).
+   * Integration tests:
+
+     * run “fake” issue -> plan -> run -> PR open in a mocked GitHub environment.
+   * Contract tests for the tool schema (if MCP): schema must remain backward compatible.
+
+5. **UX and safety**
+
+   * “Approval gates” in TUI for risky actions (force-push, PR open, mass edits).
+   * Secret redaction in logs.
+   * Rate-limit/retry policies for GitHub + model calls.
+
+## The sneaky “unknown unknowns” here
+
+* **Divergent agent semantics:** Claude Skills are “auto-applied instruction modules”; Gemini Extensions are “packaged capabilities”. They’ll drift unless you generate them from one source.
+* **Tooling permissions:** once you make tool calls easy, you’ve also made dangerous actions easy. You’ll want a policy layer and explicit gates, not just “please be careful”.
+* **Version churn:** both ecosystems are moving fast. Build a compatibility harness and snapshot tests around your integration artifacts so you catch breakage early. (Your instinct to use insta is dead-on.)
+
+*Footnote (new thing I learned/fixed): Claude Code Skills are filesystem-based “Custom Skills” that Claude discovers automatically (Skill directories with `SKILL.md`), while Gemini CLI Extensions can package prompts + MCP servers + commands — that symmetry is perfect for shipping TIT “front-end packs” generated from a single capability manifest.*
+
+[1]: https://code.claude.com/docs/en/skills?utm_source=chatgpt.com "Agent Skills - Claude Code Docs"
+[2]: https://platform.claude.com/docs/en/build-with-claude/skills-guide?utm_source=chatgpt.com "Using Agent Skills with the API - Claude Docs"
+[3]: https://geminicli.com/docs/extensions/?utm_source=chatgpt.com "Gemini CLI extensions"
+[4]: https://ai.google.dev/gemini-api/docs?utm_source=chatgpt.com "Gemini API content_copy - Google AI for Developers"
+
+</plan 3>
+
+<plan 4>
+# TIT Skills & Extensions Architecture
+
+## 🎯 Executive Summary
+
+TIT should treat **Skills** and **Extensions** as first-class citizens — not afterthoughts. They represent the primary mechanism for:
+
+1. **Customizing AI behavior** per project, team, or task type
+2. **Extending capabilities** to external services beyond GitHub
+3. **Sharing knowledge** between AI invocations (breaking the "amnesia" problem)
+4. **Standardizing patterns** so AI outputs are consistent and predictable
+
+---
+
+## 📚 Conceptual Model
+
+### Skills vs Extensions: What's the Difference?
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                         SKILL                                           │
+│  "How to think about X"                                                 │
+│                                                                         │
+│  • Context injection (prompt engineering)                               │
+│  • Best practices, conventions, patterns                                │
+│  • Project-specific knowledge                                           │
+│  • No external I/O — pure knowledge                                     │
+│                                                                         │
+│  Examples:                                                              │
+│    - "Always use Result<T, E> not panic!()"                            │
+│    - "Our API uses snake_case for JSON fields"                         │
+│    - "Tests go in tests/ not alongside source"                         │
+└─────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│                        EXTENSION                                        │
+│  "How to interact with X"                                               │
+│                                                                         │
+│  • Tool/API access                                                      │
+│  • External service integration                                         │
+│  • Credentials and auth                                                 │
+│  • Has I/O side effects                                                 │
+│                                                                         │
+│  Examples:                                                              │
+│    - GitHub: create PR, comment, merge                                  │
+│    - Linear: create/update issues                                       │
+│    - Slack: send notifications                                          │
+│    - CI: trigger builds, get results                                    │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### The Skill/Extension Lifecycle
+
+```
+┌──────────────┐     ┌──────────────┐     ┌──────────────┐
+│   DISCOVER   │────►│    LOAD      │────►│   INJECT     │
+│              │     │              │     │              │
+│ - Built-in   │     │ - Parse      │     │ - Add to     │
+│ - Project    │     │ - Validate   │     │   context    │
+│ - User       │     │ - Resolve    │     │ - Register   │
+│ - Remote     │     │   deps       │     │   tools      │
+└──────────────┘     └──────────────┘     └──────────────┘
+                                                 │
+                     ┌───────────────────────────┘
+                     ▼
+              ┌──────────────┐     ┌──────────────┐
+              │    APPLY     │────►│   OBSERVE    │
+              │              │     │              │
+              │ - AI uses    │     │ - Track      │
+              │   skill/ext  │     │   usage      │
+              │ - Execute    │     │ - Measure    │
+              │   tools      │     │   outcomes   │
+              └──────────────┘     └──────────────┘
+```
+
+---
+
+## 🏗️ Architecture
+
+### Directory Structure
+
+```
+~/.config/tit/
+├── skills/
+│   ├── builtin/           # Ships with TIT
+│   │   ├── planning.skill.md
+│   │   ├── code-review.skill.md
+│   │   ├── conflict-resolution.skill.md
+│   │   ├── testing.skill.md
+│   │   └── task-routing.skill.md
+│   ├── community/         # Downloaded from registry
+│   │   ├── rust-conventions.skill.md
+│   │   └── typescript-best-practices.skill.md
+│   └── user/              # User-created
+│       └── my-project.skill.md
+│
+├── extensions/
+│   ├── builtin/
+│   │   ├── github.ext.toml
+│   │   ├── filesystem.ext.toml
+│   │   └── git.ext.toml
+│   ├── community/
+│   │   ├── linear.ext.toml
+│   │   ├── slack.ext.toml
+│   │   └── jira.ext.toml
+│   └── user/
+│       └── internal-api.ext.toml
+│
+└── config.toml            # Global config, extension credentials
+```
+
+### Project-Level Overrides
+
+```
+<project-root>/
+├── .tit/
+│   ├── skills/            # Project-specific skills
+│   │   └── conventions.skill.md
+│   ├── extensions/        # Project-specific extensions
+│   │   └── staging-api.ext.toml
+│   └── config.toml        # Project-level config
+```
+
+### Skill File Format (SKILL.md)
+
+```markdown
+---
+name: rust-error-handling
+version: 1.0.0
+applies_to:
+  - languages: [rust]
+  - task_types: [implementation, refactoring]
+priority: 100  # Higher = applied later (can override)
+conflicts_with: []
+requires: []
+---
+
+# Rust Error Handling Conventions
+
+## Context for AI
+
+When writing or reviewing Rust code, apply these error handling patterns:
+
+### 1. Error Types
+
+Use `thiserror` for library errors, `anyhow` for application errors.
+
+```rust
+// Library code (tit-core)
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum TaskError {
+    #[error("task {id} not found")]
+    NotFound { id: TaskId },
+    
+    #[error("task {id} is blocked by {blocker}")]
+    Blocked { id: TaskId, blocker: TaskId },
+    
+    #[error(transparent)]
+    GitHub(#[from] octocrab::Error),
+}
+
+// Application code (tit-cli)
+use anyhow::{Context, Result};
+
+fn main() -> Result<()> {
+    run().context("failed to run TIT")?;
+    Ok(())
+}
+```
+
+### 2. Never Panic in Libraries
+
+Replace all `unwrap()` and `expect()` with proper error handling:
+
+```rust
+// ❌ Bad
+let config = fs::read_to_string("config.toml").unwrap();
+
+// ✅ Good
+let config = fs::read_to_string("config.toml")
+    .context("failed to read config.toml")?;
+```
+
+### 3. Error Context Chain
+
+Always add context at API boundaries:
+
+```rust
+pub async fn fetch_issue(id: u64) -> Result<Issue, TaskError> {
+    octocrab::instance()
+        .issues("owner", "repo")
+        .get(id)
+        .await
+        .map_err(|e| TaskError::GitHub(e))
+        .with_context(|| format!("fetching issue #{id}"))
+}
+```
+
+## Validation Rules
+
+When reviewing code, flag violations of these patterns:
+- [ ] No `unwrap()` outside of tests
+- [ ] No `expect()` unless the message explains the invariant
+- [ ] All public functions return `Result` or are infallible
+- [ ] Error types implement `std::error::Error`
+```
+
+### Extension File Format (EXT.toml)
+
+```toml
+[extension]
+name = "linear"
+version = "1.0.0"
+description = "Linear issue tracker integration"
+provider = "gemini"  # Which AI provider supports this natively, or "universal"
+
+[auth]
+type = "api_key"
+env_var = "LINEAR_API_KEY"
+# Or for OAuth:
+# type = "oauth2"
+# client_id_env = "LINEAR_CLIENT_ID"
+# client_secret_env = "LINEAR_CLIENT_SECRET"
+# scopes = ["read", "write"]
+
+[capabilities]
+# What this extension can do
+read_issues = true
+write_issues = true
+read_projects = true
+webhooks = false
+
+[tools]
+# Tool definitions for AI consumption
+
+[tools.list_issues]
+description = "List issues from Linear with optional filters"
+parameters = [
+    { name = "project_id", type = "string", required = false },
+    { name = "status", type = "string", enum = ["backlog", "todo", "in_progress", "done"], required = false },
+    { name = "limit", type = "integer", default = 20 },
+]
+returns = "Array of issue objects with id, title, description, status, assignee"
+
+[tools.create_issue]
+description = "Create a new issue in Linear"
+parameters = [
+    { name = "title", type = "string", required = true },
+    { name = "description", type = "string", required = false },
+    { name = "project_id", type = "string", required = true },
+    { name = "priority", type = "integer", range = [0, 4], default = 2 },
+]
+returns = "Created issue object"
+
+[tools.update_issue]
+description = "Update an existing issue"
+parameters = [
+    { name = "issue_id", type = "string", required = true },
+    { name = "status", type = "string", required = false },
+    { name = "title", type = "string", required = false },
+    { name = "description", type = "string", required = false },
+]
+returns = "Updated issue object"
+
+[rate_limits]
+requests_per_minute = 60
+requests_per_hour = 1000
+
+[implementation]
+# For universal extensions, provide implementation
+type = "http"
+base_url = "https://api.linear.app/graphql"
+auth_header = "Authorization: Bearer {api_key}"
+
+# GraphQL queries for each tool
+[implementation.queries.list_issues]
+query = """
+query ListIssues($projectId: ID, $status: String, $limit: Int) {
+  issues(filter: { project: { id: { eq: $projectId } }, state: { name: { eq: $status } } }, first: $limit) {
+    nodes { id title description state { name } assignee { name } }
+  }
+}
+"""
+```
+
+---
+
+## 🎁 Built-in Skills (Ships with TIT)
+
+### 1. `planning.skill.md` — Issue Decomposition
+
+```markdown
+---
+name: tit-planning
+version: 1.0.0
+applies_to:
+  - task_types: [planning]
+priority: 50
+---
+
+# TIT Planning Skill
+
+## How to Decompose Issues into Tasks
+
+When given an issue to plan, follow this process:
+
+### 1. Understand the Scope
+
+- Read the full issue description
+- Check linked issues and PRs
+- Identify acceptance criteria (explicit or implied)
+- Note any constraints or non-functional requirements
+
+### 2. Identify Deliverables
+
+Map each acceptance criterion to a concrete deliverable:
+- Code changes (which files, which modules)
+- Tests (unit, integration, e2e)
+- Documentation updates
+- Configuration changes
+
+### 3. Create Task DAG
+
+Break deliverables into atomic tasks with:
+- Clear start and end state
+- Single responsibility
+- Explicit dependencies
+- Estimated complexity (S/M/L/XL)
+
+### 4. Identify Parallelization Opportunities
+
+Tasks are parallelizable if:
+- They modify different files
+- They have no data dependencies
+- They can be tested independently
+
+### 5. Plan Verification
+
+For each task, define:
+- How to verify it's complete
+- What tests must pass
+- What review criteria apply
+
+## Output Format
+
+```yaml
+feature: <feature-name>
+issue: <issue-url>
+tasks:
+  - id: TASK-001
+    description: <what to do>
+    deliverables:
+      - <file or artifact>
+    dependencies: []
+    parallelizable: true
+    size: S
+    verification:
+      - <how to verify>
+```
+```
+
+### 2. `code-review.skill.md` — PR Review
+
+```markdown
+---
+name: tit-code-review
+version: 1.0.0
+applies_to:
+  - task_types: [review]
+priority: 50
+---
+
+# TIT Code Review Skill
+
+## Review Checklist
+
+### Correctness
+- [ ] Does the code do what the issue/task asked for?
+- [ ] Are edge cases handled?
+- [ ] Are error conditions handled appropriately?
+
+### Testing
+- [ ] Are new code paths tested?
+- [ ] Do tests actually assert the right things (not just run)?
+- [ ] Are tests deterministic (no time/random dependencies)?
+
+### Security
+- [ ] Input validation present?
+- [ ] No secrets in code?
+- [ ] SQL injection / XSS / CSRF concerns addressed?
+
+### Performance
+- [ ] No N+1 queries?
+- [ ] Appropriate caching?
+- [ ] No unbounded growth (memory leaks)?
+
+### Maintainability
+- [ ] Code is readable without excessive comments?
+- [ ] No magic numbers/strings?
+- [ ] Consistent with project conventions?
+
+## Review Output Format
+
+```markdown
+## Summary
+<1-2 sentence overall assessment>
+
+## Blockers 🚫
+<Issues that must be fixed before merge>
+
+## Suggestions 💡
+<Improvements that would be nice but aren't blocking>
+
+## Questions ❓
+<Clarifications needed from author>
+
+## Approval
+<APPROVE | REQUEST_CHANGES | COMMENT>
+```
+```
+
+### 3. `conflict-resolution.skill.md` — Handling Conflicts
+
+```markdown
+---
+name: tit-conflict-resolution
+version: 1.0.0
+applies_to:
+  - task_types: [conflict_resolution]
+priority: 50
+---
+
+# TIT Conflict Resolution Skill
+
+## Types of Conflicts
+
+### 1. Git Merge Conflicts
+
+Textual conflicts in files. Resolution strategy:
+
+1. **Identify conflict scope**: Single line? Block? Whole file?
+2. **Understand both sides**: What was each change trying to do?
+3. **Prefer newer intent**: Usually the feature branch intent wins
+4. **Preserve both if orthogonal**: If changes are to different aspects, keep both
+5. **Re-run tests**: Always verify resolution with tests
+
+### 2. Semantic Conflicts
+
+Code compiles but behavior is wrong. Detection:
+
+- Type errors after merge
+- Test failures after merge
+- Runtime errors in integration tests
+
+Resolution:
+1. Identify which change "wins" based on issue priority
+2. Update dependent code to match
+3. Add tests for the interaction
+
+### 3. Architectural Conflicts
+
+Parallel changes made incompatible design decisions.
+
+Resolution:
+1. STOP — This requires human decision
+2. Document both approaches with pros/cons
+3. Escalate to human checkpoint
+4. Do not attempt to merge
+
+## Conflict Resolution Output
+
+```yaml
+conflict_type: <merge | semantic | architectural>
+files_affected:
+  - <file path>
+resolution:
+  strategy: <auto | manual | escalate>
+  description: <what was done>
+  verification:
+    - <how to verify resolution>
+```
+```
+
+### 4. `task-routing.skill.md` — AI Selection
+
+```markdown
+---
+name: tit-task-routing
+version: 1.0.0
+applies_to:
+  - task_types: [routing]
+priority: 100  # High priority — applies early
+---
+
+# TIT Task Routing Skill
+
+## AI Provider Profiles
+
+### Claude Code
+**Strengths:**
+- Complex reasoning and architecture decisions
+- Large refactoring across multiple files
+- Understanding nuanced requirements
+- Writing comprehensive documentation
+
+**Weaknesses:**
+- Can be slow for simple tasks
+- Higher token cost
+
+**Best for:**
+- Planning and decomposition
+- Architecture decisions
+- Complex bug fixes
+- Code review
+
+### Gemini CLI
+**Strengths:**
+- Fast iteration
+- Good at straightforward implementations
+- Strong at following patterns
+- Lower cost
+
+**Weaknesses:**
+- May miss nuance in complex requirements
+- Less sophisticated reasoning
+
+**Best for:**
+- Simple feature implementation
+- Adding tests for existing code
+- Straightforward refactoring
+- Documentation updates
+
+### Antigravity (Editor)
+**Strengths:**
+- Interactive refinement
+- Real-time feedback
+- Human-in-the-loop iteration
+
+**Weaknesses:**
+- Requires human attention
+- Not suitable for automation
+
+**Best for:**
+- Final polish
+- UI/UX refinement
+- Cases where automated attempts failed
+
+## Routing Decision Tree
+
+```
+START
+  │
+  ├─► Task requires architectural decision?
+  │     YES ──► Claude Code
+  │     NO ───┐
+  │           ▼
+  ├─► Task affects >5 files?
+  │     YES ──► Claude Code
+  │     NO ───┐
+  │           ▼
+  ├─► Task is straightforward implementation?
+  │     YES ──► Gemini CLI
+  │     NO ───┐
+  │           ▼
+  ├─► Task requires human judgment?
+  │     YES ──► Antigravity (with human)
+  │     NO ───┐
+  │           ▼
+  └─► Default ──► Gemini CLI (cheaper, faster)
+```
+
+## Fallback Chain
+
+1. Primary: Assigned AI based on routing
+2. Fallback 1: Alternative AI if primary fails/unavailable
+3. Fallback 2: Queue for human if all AI fails
+```
+
+### 5. `testing.skill.md` — Test Generation
+
+```markdown
+---
+name: tit-testing
+version: 1.0.0
+applies_to:
+  - task_types: [implementation, testing]
+priority: 50
+---
+
+# TIT Testing Skill
+
+## Test Requirements
+
+Every code change must include appropriate tests:
+
+### Unit Tests
+- Test individual functions in isolation
+- Mock external dependencies
+- Cover happy path + error cases
+- Aim for >80% coverage of new code
+
+### Integration Tests
+- Test module interactions
+- Use real dependencies where practical
+- Test API contracts
+
+### Snapshot Tests (where applicable)
+- UI components
+- Serialization formats
+- API responses
+
+## Test Structure
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+    
+    // Group related tests
+    mod when_task_is_created {
+        use super::*;
+        
+        #[test]
+        fn it_has_pending_status() {
+            let task = Task::new("test");
+            assert_eq!(task.status, Status::Pending);
+        }
+        
+        #[test]
+        fn it_has_empty_dependencies() {
+            let task = Task::new("test");
+            assert!(task.dependencies.is_empty());
+        }
+    }
+    
+    mod when_task_is_started {
+        // ...
+    }
+}
+```
+
+## Test Naming
+
+Use descriptive names that read like documentation:
+- `it_returns_error_when_input_is_empty`
+- `it_creates_file_with_correct_permissions`
+- `it_retries_on_transient_failure`
+
+## Property-Based Testing
+
+For algorithmic code, use proptest:
+
+```rust
+use proptest::prelude::*;
+
+proptest! {
+    #[test]
+    fn task_dag_has_no_cycles(tasks in vec(any::<Task>(), 1..100)) {
+        let dag = TaskDag::from_tasks(tasks);
+        assert!(dag.is_acyclic());
+    }
+}
+```
+```
+
+---
+
+## 🎁 Built-in Extensions (Ships with TIT)
+
+### 1. `github.ext.toml` — GitHub Integration
+
+```toml
+[extension]
+name = "github"
+version = "1.0.0"
+description = "GitHub integration via octocrab"
+provider = "universal"
+
+[auth]
+type = "token"
+env_var = "GITHUB_TOKEN"
+# Also supports GitHub App:
+# type = "github_app"
+# app_id_env = "GITHUB_APP_ID"
+# private_key_env = "GITHUB_APP_PRIVATE_KEY"
+
+[capabilities]
+issues = true
+pull_requests = true
+repositories = true
+actions = true
+discussions = false
+
+[tools.get_issue]
+description = "Fetch a GitHub issue by number"
+parameters = [
+    { name = "owner", type = "string", required = true },
+    { name = "repo", type = "string", required = true },
+    { name = "number", type = "integer", required = true },
+]
+
+[tools.list_issues]
+description = "List issues with filters"
+parameters = [
+    { name = "owner", type = "string", required = true },
+    { name = "repo", type = "string", required = true },
+    { name = "state", type = "string", enum = ["open", "closed", "all"], default = "open" },
+    { name = "labels", type = "array", items = "string", required = false },
+    { name = "limit", type = "integer", default = 30 },
+]
+
+[tools.create_pr]
+description = "Create a pull request"
+parameters = [
+    { name = "owner", type = "string", required = true },
+    { name = "repo", type = "string", required = true },
+    { name = "title", type = "string", required = true },
+    { name = "body", type = "string", required = false },
+    { name = "head", type = "string", required = true },
+    { name = "base", type = "string", default = "main" },
+    { name = "draft", type = "boolean", default = false },
+]
+
+[tools.add_pr_comment]
+description = "Add a comment to a PR"
+parameters = [
+    { name = "owner", type = "string", required = true },
+    { name = "repo", type = "string", required = true },
+    { name = "number", type = "integer", required = true },
+    { name = "body", type = "string", required = true },
+]
+
+[tools.get_pr_diff]
+description = "Get the diff for a pull request"
+parameters = [
+    { name = "owner", type = "string", required = true },
+    { name = "repo", type = "string", required = true },
+    { name = "number", type = "integer", required = true },
+]
+
+[tools.merge_pr]
+description = "Merge a pull request"
+parameters = [
+    { name = "owner", type = "string", required = true },
+    { name = "repo", type = "string", required = true },
+    { name = "number", type = "integer", required = true },
+    { name = "merge_method", type = "string", enum = ["merge", "squash", "rebase"], default = "squash" },
+]
+
+[tools.get_workflow_runs]
+description = "Get recent workflow runs for a repo"
+parameters = [
+    { name = "owner", type = "string", required = true },
+    { name = "repo", type = "string", required = true },
+    { name = "workflow_id", type = "string", required = false },
+    { name = "branch", type = "string", required = false },
+    { name = "status", type = "string", enum = ["queued", "in_progress", "completed"], required = false },
+]
+
+[implementation]
+type = "rust_crate"
+crate = "octocrab"
+```
+
+### 2. `git.ext.toml` — Local Git Operations
+
+```toml
+[extension]
+name = "git"
+version = "1.0.0"
+description = "Local git repository operations"
+provider = "universal"
+
+[auth]
+type = "none"  # Uses local git config
+
+[capabilities]
+read = true
+write = true
+branch = true
+commit = true
+merge = true
+
+[tools.status]
+description = "Get git status of working directory"
+parameters = []
+
+[tools.diff]
+description = "Get diff of changes"
+parameters = [
+    { name = "staged", type = "boolean", default = false },
+    { name = "file", type = "string", required = false },
+]
+
+[tools.create_branch]
+description = "Create and checkout a new branch"
+parameters = [
+    { name = "name", type = "string", required = true },
+    { name = "from", type = "string", default = "HEAD" },
+]
+
+[tools.commit]
+description = "Create a commit with staged changes"
+parameters = [
+    { name = "message", type = "string", required = true },
+    { name = "all", type = "boolean", default = false },
+]
+
+[tools.push]
+description = "Push branch to remote"
+parameters = [
+    { name = "remote", type = "string", default = "origin" },
+    { name = "branch", type = "string", required = false },
+    { name = "force", type = "boolean", default = false },
+]
+
+[tools.fetch]
+description = "Fetch from remote"
+parameters = [
+    { name = "remote", type = "string", default = "origin" },
+    { name = "prune", type = "boolean", default = true },
+]
+
+[tools.rebase]
+description = "Rebase current branch onto target"
+parameters = [
+    { name = "onto", type = "string", required = true },
+    { name = "interactive", type = "boolean", default = false },
+]
+
+[tools.create_worktree]
+description = "Create a new worktree for parallel work"
+parameters = [
+    { name = "path", type = "string", required = true },
+    { name = "branch", type = "string", required = true },
+]
+
+[implementation]
+type = "subprocess"
+binary = "git"
+```
+
+### 3. `filesystem.ext.toml` — File Operations
+
+```toml
+[extension]
+name = "filesystem"
+version = "1.0.0"
+description = "Safe filesystem operations within project"
+provider = "universal"
+
+[auth]
+type = "none"
+
+[capabilities]
+read = true
+write = true
+delete = true
+execute = false  # No arbitrary execution
+
+[security]
+# Sandboxed to project root
+allowed_paths = ["${PROJECT_ROOT}"]
+denied_paths = ["${PROJECT_ROOT}/.git/objects", "${HOME}/.ssh"]
+max_file_size = "10MB"
+
+[tools.read_file]
+description = "Read contents of a file"
+parameters = [
+    { name = "path", type = "string", required = true },
+    { name = "encoding", type = "string", default = "utf-8" },
+]
+
+[tools.write_file]
+description = "Write contents to a file"
+parameters = [
+    { name = "path", type = "string", required = true },
+    { name = "content", type = "string", required = true },
+    { name = "create_dirs", type = "boolean", default = true },
+]
+
+[tools.list_dir]
+description = "List directory contents"
+parameters = [
+    { name = "path", type = "string", required = true },
+    { name = "recursive", type = "boolean", default = false },
+    { name = "pattern", type = "string", required = false },
+]
+
+[tools.search_files]
+description = "Search for files matching pattern"
+parameters = [
+    { name = "pattern", type = "string", required = true },
+    { name = "path", type = "string", default = "." },
+    { name = "content_pattern", type = "string", required = false },
+]
+
+[tools.move_file]
+description = "Move or rename a file"
+parameters = [
+    { name = "from", type = "string", required = true },
+    { name = "to", type = "string", required = true },
+]
+
+[tools.delete_file]
+description = "Delete a file (with confirmation)"
+parameters = [
+    { name = "path", type = "string", required = true },
+    { name = "force", type = "boolean", default = false },
+]
+
+[implementation]
+type = "rust_native"
+```
+
+---
+
+## 🔌 Extension: Provider Integration
+
+### How Claude Skills Map to TIT
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                    CLAUDE SKILLS IN CLAUDE.AI                       │
+│                                                                     │
+│  /mnt/skills/                                                       │
+│  ├── public/           ──────────────────────────────────────────┐  │
+│  │   ├── docx/SKILL.md     Anthropic-provided skills            │  │
+│  │   ├── pdf/SKILL.md                                            │  │
+│  │   └── pptx/SKILL.md                                           │  │
+│  ├── user/             ──────────────────────────────────────────┤  │
+│  │   └── custom/SKILL.md   User-uploaded skills                  │  │
+│  └── examples/         ──────────────────────────────────────────┘  │
+│                                                                     │
+└─────────────────────────────────────────────────────────────────────┘
+                              │
+                              │ TIT Translation
+                              ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                      TIT SKILL SYSTEM                               │
+│                                                                     │
+│  ~/.config/tit/skills/                                              │
+│  ├── builtin/          ◄──── Ships with TIT                        │
+│  ├── community/        ◄──── Downloaded from registry              │
+│  └── user/             ◄──── User-created + imported from Claude   │
+│                                                                     │
+│  .tit/skills/          ◄──── Project-specific                      │
+│                                                                     │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### How Gemini Extensions Map to TIT
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                  GEMINI EXTENSIONS                                  │
+│                                                                     │
+│  - Google Workspace (Docs, Sheets, Drive)                          │
+│  - Google Maps                                                      │
+│  - YouTube                                                          │
+│  - Custom via API                                                   │
+│                                                                     │
+└─────────────────────────────────────────────────────────────────────┘
+                              │
+                              │ TIT Translation
+                              ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                   TIT EXTENSION SYSTEM                              │
+│                                                                     │
+│  Universal Extension Format (.ext.toml)                             │
+│    │                                                                │
+│    ├── provider = "gemini"   ──► Use Gemini's native extension     │
+│    ├── provider = "claude"   ──► Use Claude's tool system          │
+│    └── provider = "universal" ─► TIT implements (HTTP/subprocess)  │
+│                                                                     │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 🧠 Skill/Extension Resolution Algorithm
+
+```rust
+/// Determines which skills apply to a given task
+pub fn resolve_skills(task: &Task, config: &Config) -> Vec<Skill> {
+    let mut candidates: Vec<(Skill, i32)> = Vec::new();
+    
+    // 1. Gather all skills from all sources
+    let all_skills = [
+        load_skills(&config.builtin_skills_dir),
+        load_skills(&config.community_skills_dir),
+        load_skills(&config.user_skills_dir),
+        load_skills(&config.project_skills_dir),
+    ].concat();
+    
+    // 2. Filter by applicability
+    for skill in all_skills {
+        if skill.applies_to(task) {
+            candidates.push((skill.clone(), skill.priority));
+        }
+    }
+    
+    // 3. Check for conflicts
+    let mut resolved: Vec<Skill> = Vec::new();
+    for (skill, priority) in candidates.iter().sorted_by_key(|(_, p)| *p) {
+        let dominated = resolved.iter().any(|existing| {
+            existing.dominates(&skill) || skill.conflicts_with.contains(&existing.name)
+        });
+        if !dominated {
+            resolved.push(skill.clone());
+        }
+    }
+    
+    // 4. Sort by priority (lower first, so higher priority applied last = wins)
+    resolved.sort_by_key(|s| s.priority);
+    resolved
+}
+
+/// Determines which extensions are available for a task
+pub fn resolve_extensions(task: &Task, config: &Config) -> Vec<Extension> {
+    let mut available: Vec<Extension> = Vec::new();
+    
+    // Load all extensions
+    let all_extensions = [
+        load_extensions(&config.builtin_extensions_dir),
+        load_extensions(&config.community_extensions_dir),
+        load_extensions(&config.user_extensions_dir),
+        load_extensions(&config.project_extensions_dir),
+    ].concat();
+    
+    // Filter by:
+    // 1. Auth available (credentials configured)
+    // 2. Provider compatibility (if task is routed to specific AI)
+    // 3. Capability requirements (if task needs specific tools)
+    
+    for ext in all_extensions {
+        if ext.has_valid_auth(&config) && ext.compatible_with_provider(&task.assigned_provider) {
+            available.push(ext);
+        }
+    }
+    
+    available
+}
+```
+
+---
+
+## 🎯 Recommendation: Built-in vs Optional
+
+### Must Ship Built-in ✅
+
+| Component | Rationale |
+|-----------|-----------|
+| `planning.skill.md` | Core to TIT's value proposition |
+| `code-review.skill.md` | Essential for quality gates |
+| `conflict-resolution.skill.md` | Required for parallel execution |
+| `task-routing.skill.md` | Enables multi-AI orchestration |
+| `testing.skill.md` | Ensures code quality |
+| `github.ext.toml` | Primary integration target |
+| `git.ext.toml` | Required for version control |
+| `filesystem.ext.toml` | Required for code changes |
+
+### Should Ship as Optional/Community 🔄
+
+| Component | Rationale |
+|-----------|-----------|
+| `rust-conventions.skill.md` | Language-specific |
+| `typescript-best-practices.skill.md` | Language-specific |
+| `linear.ext.toml` | Alternative to GitHub Issues |
+| `jira.ext.toml` | Enterprise users |
+| `slack.ext.toml` | Nice-to-have notifications |
+| `coderabbit.ext.toml` | External review tool |
+
+### User-Defined Examples 📝
+
+| Component | Use Case |
+|-----------|----------|
+| `my-company-conventions.skill.md` | Internal coding standards |
+| `internal-api.ext.toml` | Private services |
+| `feature-flags.ext.toml` | LaunchDarkly/Split integration |
+
+---
+
+## 🔮 Future: Skill/Extension Marketplace
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                    TIT REGISTRY (Future)                            │
+│                                                                     │
+│  tit install skill rust-conventions                                 │
+│  tit install extension linear                                       │
+│  tit search skills "typescript"                                     │
+│  tit publish skill ./my-skill.skill.md                              │
+│                                                                     │
+│  Registry Features:                                                 │
+│  - Versioning (semver)                                             │
+│  - Verification (signed by author)                                  │
+│  - Ratings and reviews                                              │
+│  - Usage statistics                                                 │
+│  - Dependency resolution                                            │
+│                                                                     │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 📋 Implementation Tasks
+
+### Phase 1: Core Infrastructure
+
+- [ ] TASK-SK-001: Define Skill file format and parser
+- [ ] TASK-SK-002: Define Extension file format and parser
+- [ ] TASK-SK-003: Implement skill resolution algorithm
+- [ ] TASK-SK-004: Implement extension resolution algorithm
+- [ ] TASK-SK-005: Create skill/extension discovery and loading
+
+### Phase 2: Built-in Content
+
+- [ ] TASK-SK-006: Write `planning.skill.md`
+- [ ] TASK-SK-007: Write `code-review.skill.md`
+- [ ] TASK-SK-008: Write `conflict-resolution.skill.md`
+- [ ] TASK-SK-009: Write `task-routing.skill.md`
+- [ ] TASK-SK-010: Write `testing.skill.md`
+- [ ] TASK-EX-001: Implement `github.ext.toml` with octocrab
+- [ ] TASK-EX-002: Implement `git.ext.toml` with subprocess
+- [ ] TASK-EX-003: Implement `filesystem.ext.toml` with rust-native
+
+### Phase 3: Provider Integration
+
+- [ ] TASK-SK-011: Claude Code skill injection
+- [ ] TASK-SK-012: Gemini CLI skill injection
+- [ ] TASK-EX-004: Extension tool registration for Claude
+- [ ] TASK-EX-005: Extension tool registration for Gemini
+
+### Phase 4: CLI Commands
+
+- [ ] TASK-CLI-001: `tit skill list` — Show available skills
+- [ ] TASK-CLI-002: `tit skill show <name>` — Display skill content
+- [ ] TASK-CLI-003: `tit skill create` — Scaffold new skill
+- [ ] TASK-CLI-004: `tit ext list` — Show available extensions
+- [ ] TASK-CLI-005: `tit ext configure <name>` — Set up credentials
+- [ ] TASK-CLI-006: `tit ext test <name>` — Verify extension works
+
+---
+
+## 🧪 Testing Strategy for Skills/Extensions
+
+### Skill Testing
+
+```rust
+#[test]
+fn test_skill_applies_to_rust_tasks() {
+    let skill = load_skill("rust-error-handling.skill.md");
+    let rust_task = Task::new("implement feature").with_language("rust");
+    let python_task = Task::new("implement feature").with_language("python");
+    
+    assert!(skill.applies_to(&rust_task));
+    assert!(!skill.applies_to(&python_task));
+}
+
+#[test]
+fn test_skill_priority_ordering() {
+    let skills = resolve_skills(&task, &config);
+    
+    // Higher priority skills should be later in list (applied last = wins)
+    for window in skills.windows(2) {
+        assert!(window[0].priority <= window[1].priority);
+    }
+}
+```
+
+### Extension Testing
+
+```rust
+#[test]
+fn test_github_extension_authentication() {
+    let ext = load_extension("github.ext.toml");
+    let config = Config::with_env("GITHUB_TOKEN", "test-token");
+    
+    assert!(ext.has_valid_auth(&config));
+}
+
+#[tokio::test]
+async fn test_github_extension_list_issues() {
+    let ext = load_extension("github.ext.toml");
+    let mock_server = MockServer::start().await;
+    
+    mock_server.register(mock_github_issues_response()).await;
+    
+    let result = ext.call_tool("list_issues", json!({
+        "owner": "test",
+        "repo": "test",
+        "limit": 5
+    })).await;
+    
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap().as_array().unwrap().len(), 5);
+}
+```
+
+---
+
+## 📊 Summary: Skill/Extension Integration Value
+
+| Without Skills/Extensions | With Skills/Extensions |
+|---------------------------|------------------------|
+| AI makes inconsistent decisions | AI follows codified best practices |
+| Project conventions are implicit | Project conventions are explicit and enforced |
+| Hard to extend to new services | Easy to add Linear, Jira, Slack, etc. |
+| AI knowledge resets each session | Knowledge persists and improves |
+| One-size-fits-all behavior | Customizable per project/team |
+| Difficult to debug AI decisions | Clear audit trail of applied skills |
+
+**Recommendation**: Skills and Extensions should be a **Phase 2** feature, built immediately after the core orchestrator works with hardcoded GitHub integration. The abstraction will pay dividends quickly as you want to customize behavior per project.
+
+</plan 4>
